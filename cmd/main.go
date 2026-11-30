@@ -17,14 +17,21 @@ import (
 var (
 	cfg = config.DefaultConfig()
 	log = logrus.New()
+
+	// minSensibleRefresh is the shortest refresh that doesn't hammer providers.
+	minSensibleRefresh = 10 * time.Minute
+
+	// version is set at build time: -ldflags "-X main.version=1.2.3".
+	version = "dev"
 )
 
 func main() {
 	rootCmd := &cobra.Command{
-		Use:   "iptv",
-		Short: "IPTV proxy with HDHomeRun emulation for Plex",
-		Long:  `A simple IPTV proxy that emulates an HDHomeRun tuner for Plex Live TV.`,
-		RunE:  run,
+		Use:     "iptv",
+		Short:   "IPTV proxy with HDHomeRun emulation for Plex",
+		Long:    `A simple IPTV proxy that emulates an HDHomeRun tuner for Plex Live TV.`,
+		Version: version,
+		RunE:    run,
 	}
 
 	// Required flags
@@ -80,10 +87,15 @@ func run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if cfg.RefreshInterval < minSensibleRefresh {
+		log.WithField("refresh", cfg.RefreshInterval).Warn("Refresh interval is very short: the whole EPG is downloaded on every refresh")
+	}
+
 	log.WithFields(logrus.Fields{
-		"m3u":  cfg.M3UURL,
-		"epg":  cfg.EPGURL,
-		"base": cfg.BaseURL,
+		"version": version,
+		"m3u":     config.RedactURL(cfg.M3UURL),
+		"epg":     redactEach(cfg.EPGURLs()),
+		"base":    cfg.BaseURL,
 	}).Info("Starting IPTV proxy")
 
 	// Create and start server
@@ -104,4 +116,13 @@ func run(cmd *cobra.Command, args []string) error {
 	log.Info("Received shutdown signal")
 
 	return srv.Stop()
+}
+
+func redactEach(urls []string) []string {
+	out := make([]string, len(urls))
+	for i, u := range urls {
+		out[i] = config.RedactURL(u)
+	}
+
+	return out
 }

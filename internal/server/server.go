@@ -67,21 +67,21 @@ func (s *Server) Start(ctx context.Context) error {
 	// Fetch initial data
 	s.log.Info("Fetching initial data")
 
-	if err := s.fetcher.FetchAll(serverCtx); err != nil {
-		cancel()
-
-		return fmt.Errorf("failed to fetch initial data: %w", err)
+	// A provider outage at boot must not crash-loop the container: serve
+	// (lineups answer 503 until data arrives) and let the refresher retry soon.
+	initialErr := s.fetcher.FetchAll(serverCtx)
+	if initialErr != nil {
+		s.log.WithError(initialErr).Error("Initial data fetch failed, will retry")
+	} else {
+		s.logTunerStatus()
 	}
 
 	// Start data refresher
-	if err := s.refresher.Start(serverCtx); err != nil {
+	if err := s.refresher.Start(serverCtx, initialErr != nil); err != nil {
 		cancel()
 
 		return fmt.Errorf("failed to start refresher: %w", err)
 	}
-
-	// Start status logger
-	go s.startStatusLogger(serverCtx)
 
 	// Create routes
 	routes := NewRoutes(s.log, s.cfg, s.store)
@@ -161,29 +161,11 @@ func (s *Server) run(ctx context.Context) {
 	}
 
 	// Graceful shutdown
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
 
 	if err := s.server.Shutdown(shutdownCtx); err != nil {
 		s.log.WithError(err).Warn("Server shutdown error")
-	}
-}
-
-// startStatusLogger logs available tuners every minute.
-func (s *Server) startStatusLogger(ctx context.Context) {
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-
-	// Log immediately on start
-	s.logTunerStatus()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.logTunerStatus()
-		}
 	}
 }
 

@@ -28,68 +28,103 @@ type Channel struct {
 	Original string
 }
 
-// Parse extracts channel information from M3U playlist data.
+// Parse extracts channel information from M3U playlist data. It is strict: an
+// #EXTINF without a URL fails the whole playlist. See ParseLenient.
 func Parse(data []byte) ([]Channel, error) {
-	channels := make([]Channel, 0, 100)
-	reader := bytes.NewReader(data)
-	scanner := bufio.NewScanner(reader)
-
-	var currentChannel *Channel
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		line = strings.TrimSpace(line)
-
-		if line == "" {
-			continue
-		}
-
-		if strings.HasPrefix(line, "#EXTM3U") {
-			continue
-		}
-
-		if strings.HasPrefix(line, "#EXTINF:") {
-			if currentChannel != nil {
-				return nil, ErrOrphanedChannel
-			}
-
-			currentChannel = &Channel{
-				Original: line,
-			}
-
-			currentChannel.TVGID = extractAttribute(line, "tvg-id")
-			currentChannel.TVGName = extractAttribute(line, "tvg-name")
-			currentChannel.TVGLogo = extractAttribute(line, "tvg-logo")
-			currentChannel.Group = extractAttribute(line, "group-title")
-
-			parts := strings.SplitN(line, ",", 2)
-			if len(parts) == 2 {
-				currentChannel.Name = strings.TrimSpace(parts[1])
-			}
-		} else if !strings.HasPrefix(line, "#") && currentChannel != nil {
-			currentChannel.URL = line
-			channels = append(channels, *currentChannel)
-			currentChannel = nil
-		}
+	channels, skipped, err := parse(data)
+	if err != nil {
+		return nil, err
 	}
 
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error scanning M3U data: %w", err)
-	}
-
-	if currentChannel != nil {
-		return nil, ErrIncompleteChannel
+	if len(skipped) > 0 {
+		return nil, skipped[0]
 	}
 
 	return channels, nil
 }
 
-func extractAttribute(line, attr string) string {
-	pattern := fmt.Sprintf(`%s="([^"]*)"`, regexp.QuoteMeta(attr))
-	re := regexp.MustCompile(pattern)
-	matches := re.FindStringSubmatch(line)
+// ParseLenient is Parse, but an #EXTINF without a URL is skipped instead of
+// failing the playlist. It returns how many entries were skipped, so one bad
+// line from a provider doesn't take every channel offline.
+func ParseLenient(data []byte) ([]Channel, int, error) {
+	channels, skipped, err := parse(data)
 
-	if len(matches) > 1 {
+	return channels, len(skipped), err
+}
+
+func parse(data []byte) ([]Channel, []error, error) {
+	channels := make([]Channel, 0, 100)
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // allow long #EXTINF lines
+
+	var (
+		current *Channel
+		skipped []error
+	)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+
+		switch {
+		case line == "", strings.HasPrefix(line, "#EXTM3U"):
+			continue
+		case strings.HasPrefix(line, "#EXTINF:"):
+			if current != nil {
+				skipped = append(skipped, ErrOrphanedChannel)
+			}
+
+			current = parseExtinf(line)
+		case strings.HasPrefix(line, "#"):
+			continue // other directives (#EXTVLCOPT, #EXTGRP, ...)
+		case current != nil:
+			current.URL = line
+			channels = append(channels, *current)
+			current = nil
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, nil, fmt.Errorf("error scanning M3U data: %w", err)
+	}
+
+	if current != nil {
+		skipped = append(skipped, ErrIncompleteChannel)
+	}
+
+	return channels, skipped, nil
+}
+
+func parseExtinf(line string) *Channel {
+	ch := &Channel{
+		Original: line,
+		TVGID:    extractAttribute(line, "tvg-id"),
+		TVGName:  extractAttribute(line, "tvg-name"),
+		TVGLogo:  extractAttribute(line, "tvg-logo"),
+		Group:    extractAttribute(line, "group-title"),
+	}
+
+	if parts := strings.SplitN(line, ",", 2); len(parts) == 2 {
+		ch.Name = strings.TrimSpace(parts[1])
+	}
+
+	return ch
+}
+
+var attributeRes = map[string]*regexp.Regexp{}
+
+func init() {
+	for _, attr := range []string{"tvg-id", "tvg-name", "tvg-logo", "group-title"} {
+		attributeRes[attr] = regexp.MustCompile(regexp.QuoteMeta(attr) + `="([^"]*)"`)
+	}
+}
+
+func extractAttribute(line, attr string) string {
+	re, ok := attributeRes[attr]
+	if !ok {
+		re = regexp.MustCompile(regexp.QuoteMeta(attr) + `="([^"]*)"`)
+	}
+
+	if matches := re.FindStringSubmatch(line); len(matches) > 1 {
 		return matches[1]
 	}
 
@@ -120,13 +155,13 @@ func Rewrite(channels []Channel, channelMap map[string]string) string {
 			tvgID = epgID
 		}
 
-		sb.WriteString(fmt.Sprintf("#EXTINF:-1 tvg-id=\"%s\" tvg-name=\"%s\" tvg-logo=\"%s\" group-title=\"%s\",%s\n",
+		fmt.Fprintf(&sb, "#EXTINF:-1 tvg-id=\"%s\" tvg-name=\"%s\" tvg-logo=\"%s\" group-title=\"%s\",%s\n",
 			tvgID,
 			channel.TVGName,
 			channel.TVGLogo,
 			channel.Group,
 			channel.Name,
-		))
+		)
 		sb.WriteString(channel.URL + "\n")
 
 		if i < len(channels)-1 {

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,13 +17,14 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const noProgramsMsg = "NO PROGRAMS"
+const fetchTimeout = 5 * time.Minute
 
 var (
-	m3uPath  string
-	epgPath  string
-	logLevel string
-	log      = logrus.New()
+	m3uPath       string
+	epgPath       string
+	logLevel      string
+	unmatchedOnly bool
+	log           = logrus.New()
 )
 
 func main() {
@@ -31,31 +33,29 @@ func main() {
 		Short: "Debug EPG channel matching",
 		Long: `A debugging tool to analyze how M3U channels match to EPG data.
 
-Outputs detailed information about:
-- Which channels matched and by what strategy (tvg-id, display-name, normalized)
-- Which channels failed to match and why
-- Close matches that almost matched
-- Summary statistics
+It runs the same matching the server uses and reports, per M3U channel:
+- how it matched (tvg-id, display-name, normalized) and to which EPG channel
+- whether that EPG channel actually has programmes
+- for unmatched channels, EPG channels with similar names
 
 Examples:
   # Using local files
-  go run cmd/matcher/main.go --m3u testdata/channels.m3u --epg testdata/epg.xml
+  go run ./cmd/matcher --m3u testdata/channels.m3u --epg testdata/epg.xml
 
-  # Using URLs
-  go run cmd/matcher/main.go --m3u https://example.com/playlist.m3u --epg https://epg.example.com/epg.xml`,
+  # Using URLs, only the channels that have no guide
+  go run ./cmd/matcher --m3u https://example.com/playlist.m3u --epg https://epg.example.com/epg.xml --unmatched`,
 		RunE: run,
 	}
 
 	rootCmd.Flags().StringVar(&m3uPath, "m3u", "", "Path or URL to M3U playlist (required)")
 	rootCmd.Flags().StringVar(&epgPath, "epg", "", "Path or URL to EPG XML (required)")
-	rootCmd.Flags().StringVar(&logLevel, "log-level", "debug", "Log level (debug, info, warn, error)")
+	rootCmd.Flags().StringVar(&logLevel, "log-level", "warn", "Log level (debug, info, warn, error)")
+	rootCmd.Flags().BoolVar(&unmatchedOnly, "unmatched", false, "Only list channels without guide data")
 
-	if err := rootCmd.MarkFlagRequired("m3u"); err != nil {
-		log.WithError(err).Fatal("Failed to mark m3u flag as required")
-	}
-
-	if err := rootCmd.MarkFlagRequired("epg"); err != nil {
-		log.WithError(err).Fatal("Failed to mark epg flag as required")
+	for _, flag := range []string{"m3u", "epg"} {
+		if err := rootCmd.MarkFlagRequired(flag); err != nil {
+			log.WithError(err).Fatalf("Failed to mark %s flag as required", flag)
+		}
 	}
 
 	if err := rootCmd.Execute(); err != nil {
@@ -64,56 +64,51 @@ Examples:
 }
 
 // loadData fetches data from a URL or reads from a local file.
-func loadData(path string) ([]byte, error) {
-	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
-		resp, err := http.Get(path) //nolint:gosec,noctx // User-provided URL for CLI tool
-		if err != nil {
-			return nil, fmt.Errorf("failed to fetch URL: %w", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("HTTP request failed with status: %s", resp.Status)
-		}
-
-		return io.ReadAll(resp.Body)
+func loadData(ctx context.Context, path string) ([]byte, error) {
+	if !strings.HasPrefix(path, "http://") && !strings.HasPrefix(path, "https://") {
+		return os.ReadFile(path)
 	}
 
-	return os.ReadFile(path)
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch URL: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP request failed with status: %s", resp.Status)
+	}
+
+	return io.ReadAll(resp.Body)
 }
 
-func run(cmd *cobra.Command, args []string) error {
-	// Configure logger
+func run(cmd *cobra.Command, _ []string) error {
 	level, err := logrus.ParseLevel(logLevel)
 	if err != nil {
 		return fmt.Errorf("invalid log level: %w", err)
 	}
 
 	log.SetLevel(level)
-	log.SetFormatter(&logrus.TextFormatter{
-		FullTimestamp:   true,
-		TimestampFormat: time.RFC3339,
-	})
 
-	// Load M3U
-	log.WithField("source", m3uPath).Info("Loading M3U")
-
-	m3uData, err := loadData(m3uPath)
+	m3uData, err := loadData(cmd.Context(), m3uPath)
 	if err != nil {
 		return fmt.Errorf("failed to load M3U: %w", err)
 	}
 
-	m3uChannels, err := m3u.Parse(m3uData)
+	m3uChannels, skipped, err := m3u.ParseLenient(m3uData)
 	if err != nil {
 		return fmt.Errorf("failed to parse M3U: %w", err)
 	}
 
-	log.WithField("count", len(m3uChannels)).Info("Parsed M3U channels")
-
-	// Load EPG
-	log.WithField("source", epgPath).Info("Loading EPG")
-
-	epgData, err := loadData(epgPath)
+	epgData, err := loadData(cmd.Context(), epgPath)
 	if err != nil {
 		return fmt.Errorf("failed to load EPG: %w", err)
 	}
@@ -123,199 +118,118 @@ func run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to parse EPG: %w", err)
 	}
 
-	log.WithFields(logrus.Fields{
-		"channels":   len(epgTV.Channels),
-		"programmes": len(epgTV.Programs),
-	}).Info("Parsed EPG data")
+	result := epg.FilterForMerge(log, epgTV, m3uChannels)
 
-	// Run the actual Filter function from internal/epg
-	fmt.Println("\n" + strings.Repeat("=", 80))
-	fmt.Println("RUNNING EPG FILTER (internal/epg.Filter)")
-	fmt.Println(strings.Repeat("=", 80))
-
-	filteredEPG, channelIDMap := epg.Filter(log, epgTV, m3uChannels)
-
-	// Analyze and print results
-	analyzeResults(m3uChannels, epgTV, filteredEPG, channelIDMap)
+	report(m3uChannels, skipped, epgTV, result.Matches)
 
 	return nil
 }
 
-// analyzeResults prints detailed matching analysis.
-func analyzeResults(m3uChannels []m3u.Channel, originalEPG, filteredEPG *epg.TV, channelIDMap map[string]string) {
-	// Build program count map
-	programCount := make(map[string]int, len(filteredEPG.Channels))
-
-	for _, prog := range filteredEPG.Programs {
-		programCount[prog.Channel]++
+func report(m3uChannels []m3u.Channel, skipped int, epgTV *epg.TV, matches []epg.ChannelMatch) {
+	byName := make(map[string]epg.ChannelMatch, len(matches))
+	for _, m := range matches {
+		byName[m.M3UName] = m
 	}
 
-	// Build reverse map: M3U name -> EPG channel
-	m3uToEPG := make(map[string]*epg.Channel, len(filteredEPG.Channels))
+	var (
+		withGuide, noProgrammes []epg.ChannelMatch
+		unmatched               []m3u.Channel
+		byMethod                = map[string]int{}
+		seen                    = map[string]bool{}
+	)
 
-	for i := range filteredEPG.Channels {
-		ch := &filteredEPG.Channels[i]
-		if m3uName, ok := channelIDMap[ch.ID]; ok {
-			m3uToEPG[m3uName] = ch
+	for _, ch := range m3uChannels {
+		if ch.Name == "" || seen[ch.Name] {
+			continue
+		}
+
+		seen[ch.Name] = true
+
+		m, ok := byName[ch.Name]
+
+		switch {
+		case !ok:
+			unmatched = append(unmatched, ch)
+		case m.Programmes == 0:
+			noProgrammes = append(noProgrammes, m)
+		default:
+			withGuide = append(withGuide, m)
+			byMethod[m.Method]++
 		}
 	}
 
-	// Categorize results
-	var matched, unmatched []m3u.Channel
+	rule := strings.Repeat("=", 100)
 
-	for _, m3uCh := range m3uChannels {
-		if _, ok := m3uToEPG[m3uCh.Name]; ok {
-			matched = append(matched, m3uCh)
-		} else {
-			unmatched = append(unmatched, m3uCh)
+	if !unmatchedOnly {
+		fmt.Println(rule)
+		fmt.Printf("WITH GUIDE (%d)\n", len(withGuide))
+		fmt.Println(rule)
+
+		for _, m := range withGuide {
+			printMatch(epgTV, m)
+		}
+
+		fmt.Println()
+	}
+
+	fmt.Println(rule)
+	fmt.Printf("MATCHED, BUT THE EPG CHANNEL HAS NO PROGRAMMES (%d)\n", len(noProgrammes))
+	fmt.Println(rule)
+
+	for _, m := range noProgrammes {
+		printMatch(epgTV, m)
+	}
+
+	fmt.Println()
+	fmt.Println(rule)
+	fmt.Printf("NO EPG MATCH (%d)\n", len(unmatched))
+	fmt.Println(rule)
+
+	for _, ch := range unmatched {
+		fmt.Printf("  %-45s tvg-id=%q group=%q\n", truncate(ch.Name, 45), ch.TVGID, ch.Group)
+
+		for _, suggestion := range closestNames(ch.Name, epgTV.Channels) {
+			fmt.Printf("      ? %s\n", suggestion)
 		}
 	}
 
-	// Print matched channels
-	fmt.Println("\n" + strings.Repeat("-", 80))
-	fmt.Printf("MATCHED CHANNELS (%d/%d)\n", len(matched), len(m3uChannels))
-	fmt.Println(strings.Repeat("-", 80))
+	total := len(seen)
 
-	// Group by match type (infer from tvg-id presence and name comparison)
-	var byTVGID, byDisplayName, byNormalized []m3u.Channel
-
-	for _, m3uCh := range matched {
-		epgCh := m3uToEPG[m3uCh.Name]
-
-		if m3uCh.TVGID != "" && epgCh.ID == m3uCh.TVGID {
-			byTVGID = append(byTVGID, m3uCh)
-		} else if m3uCh.Name == epgCh.DisplayName {
-			byDisplayName = append(byDisplayName, m3uCh)
-		} else {
-			byNormalized = append(byNormalized, m3uCh)
-		}
-	}
-
-	// Print by category
-	if len(byTVGID) > 0 {
-		fmt.Printf("\n  [TVG-ID] (%d channels)\n", len(byTVGID))
-
-		for _, m3uCh := range byTVGID {
-			epgCh := m3uToEPG[m3uCh.Name]
-			progCount := programCount[epgCh.ID]
-			programInfo := fmt.Sprintf("%d programs", progCount)
-
-			if progCount == 0 {
-				programInfo = noProgramsMsg
-			}
-
-			fmt.Printf("    %-40s -> %-30s [%s]\n",
-				truncate(m3uCh.Name, 40),
-				truncate(epgCh.DisplayName, 30),
-				programInfo,
-			)
-		}
-	}
-
-	if len(byDisplayName) > 0 {
-		fmt.Printf("\n  [DISPLAY-NAME] (%d channels)\n", len(byDisplayName))
-
-		for _, m3uCh := range byDisplayName {
-			epgCh := m3uToEPG[m3uCh.Name]
-			progCount := programCount[epgCh.ID]
-			programInfo := fmt.Sprintf("%d programs", progCount)
-
-			if progCount == 0 {
-				programInfo = noProgramsMsg
-			}
-
-			fmt.Printf("    %-40s -> %-30s [%s]\n",
-				truncate(m3uCh.Name, 40),
-				truncate(epgCh.DisplayName, 30),
-				programInfo,
-			)
-		}
-	}
-
-	if len(byNormalized) > 0 {
-		fmt.Printf("\n  [NORMALIZED] (%d channels)\n", len(byNormalized))
-
-		for _, m3uCh := range byNormalized {
-			epgCh := m3uToEPG[m3uCh.Name]
-			progCount := programCount[epgCh.ID]
-			programInfo := fmt.Sprintf("%d programs", progCount)
-
-			if progCount == 0 {
-				programInfo = noProgramsMsg
-			}
-
-			fmt.Printf("    %-40s -> %-30s [%s]\n",
-				truncate(m3uCh.Name, 40),
-				truncate(epgCh.DisplayName, 30),
-				programInfo,
-			)
-		}
-	}
-
-	// Print unmatched channels
-	fmt.Println("\n" + strings.Repeat("-", 80))
-	fmt.Printf("UNMATCHED CHANNELS (%d/%d)\n", len(unmatched), len(m3uChannels))
-	fmt.Println(strings.Repeat("-", 80))
-
-	if len(unmatched) == 0 {
-		fmt.Println("  All channels matched!")
-	} else {
-		for _, m3uCh := range unmatched {
-			fmt.Printf("\n  %s\n", m3uCh.Name)
-			fmt.Printf("    tvg-id: %q\n", m3uCh.TVGID)
-
-			closeMatches := findClosestMatches(m3uCh.Name, originalEPG.Channels)
-			if len(closeMatches) > 0 {
-				fmt.Println("    close matches in EPG:")
-
-				for _, match := range closeMatches {
-					fmt.Printf("      - %s\n", match)
-				}
-			} else {
-				fmt.Println("    no close matches found")
-			}
-		}
-	}
-
-	// Print summary
-	fmt.Println("\n" + strings.Repeat("=", 80))
+	fmt.Println()
+	fmt.Println(rule)
 	fmt.Println("SUMMARY")
-	fmt.Println(strings.Repeat("=", 80))
-
-	matchRate := float64(len(matched)) / float64(len(m3uChannels)) * 100
-
-	fmt.Printf("  Total M3U channels:  %d\n", len(m3uChannels))
-	fmt.Printf("  Matched:             %d (%.1f%%)\n", len(matched), matchRate)
-	fmt.Printf("  Unmatched:           %d\n", len(unmatched))
-	fmt.Println()
-	fmt.Printf("  By strategy:\n")
-	fmt.Printf("    tvg-id:       %d\n", len(byTVGID))
-	fmt.Printf("    display-name: %d\n", len(byDisplayName))
-	fmt.Printf("    normalized:   %d\n", len(byNormalized))
-
-	// Count channels with real programs (not fake)
-	withPrograms := 0
-
-	for _, m3uCh := range matched {
-		epgCh := m3uToEPG[m3uCh.Name]
-		if programCount[epgCh.ID] > 1 { // More than just the fake program
-			withPrograms++
-		}
-	}
-
-	fmt.Println()
-	fmt.Printf("  Matched with programs: %d\n", withPrograms)
-	fmt.Printf("  Matched without programs: %d\n", len(matched)-withPrograms)
-
-	fmt.Println(strings.Repeat("=", 80))
+	fmt.Println(rule)
+	fmt.Printf("  M3U channels:            %d (skipped entries without URL: %d)\n", total, skipped)
+	fmt.Printf("  EPG channels:            %d, programmes: %d\n", len(epgTV.Channels), len(epgTV.Programs))
+	fmt.Printf("  With guide:              %d (%.1f%%)\n", len(withGuide), percent(len(withGuide), total))
+	fmt.Printf("    by tvg-id:             %d\n", byMethod[epg.MatchByTVGID])
+	fmt.Printf("    by display-name:       %d\n", byMethod[epg.MatchByName])
+	fmt.Printf("    by normalized name:    %d\n", byMethod[epg.MatchByNormalized])
+	fmt.Printf("    by alias:              %d\n", byMethod[epg.MatchByAlias])
+	fmt.Printf("    by normalized alias:   %d\n", byMethod[epg.MatchByNormalizedAlias])
+	fmt.Printf("    cross-region:          %d\n", byMethod[epg.MatchCrossRegion])
+	fmt.Printf("  Matched, no programmes:  %d\n", len(noProgrammes))
+	fmt.Printf("  No EPG match:            %d\n", len(unmatched))
+	fmt.Println(rule)
 }
 
-// findClosestMatches finds EPG channels with similar names using simple token matching.
-func findClosestMatches(m3uName string, epgChannels []epg.Channel) []string {
-	// Simple tokenization for matching
-	m3uLower := strings.ToLower(m3uName)
-	tokens := strings.Fields(m3uLower)
+func printMatch(epgTV *epg.TV, m epg.ChannelMatch) {
+	src := epgTV.Channels[m.EPGIndex]
+	fmt.Printf("  %-45s -> %-35s %-28s [%-12s %4d programmes]\n",
+		truncate(m.M3UName, 45), truncate(src.DisplayName, 35), truncate(m.SourceID, 28), m.Method, m.Programmes)
+}
 
+func percent(n, total int) float64 {
+	if total == 0 {
+		return 0
+	}
+
+	return 100 * float64(n) / float64(total)
+}
+
+// closestNames suggests up to 5 EPG display names sharing the most words with name.
+func closestNames(name string, channels []epg.Channel) []string {
+	tokens := strings.Fields(strings.ToLower(name))
 	if len(tokens) == 0 {
 		return nil
 	}
@@ -325,42 +239,33 @@ func findClosestMatches(m3uName string, epgChannels []epg.Channel) []string {
 		score int
 	}
 
-	candidates := make([]scored, 0, 10)
+	candidates := make([]scored, 0, 16)
 
-	for _, ch := range epgChannels {
-		epgLower := strings.ToLower(ch.DisplayName)
-		epgTokens := strings.Fields(epgLower)
+	for _, ch := range channels {
+		for _, candidate := range ch.Names() {
+			words := make(map[string]bool)
+			for _, w := range strings.Fields(strings.ToLower(candidate)) {
+				words[w] = true
+			}
 
-		// Count matching tokens
-		matches := 0
+			score := 0
 
-		for _, t1 := range tokens {
-			for _, t2 := range epgTokens {
-				if t1 == t2 {
-					matches++
-
-					break
+			for _, token := range tokens {
+				if words[token] {
+					score++
 				}
 			}
-		}
 
-		if matches > 0 {
-			candidates = append(candidates, scored{
-				name:  ch.DisplayName,
-				score: matches,
-			})
+			if score > 0 {
+				candidates = append(candidates, scored{name: fmt.Sprintf("%s [%s]", candidate, ch.ID), score: score})
+			}
 		}
 	}
 
-	// Sort by score (descending)
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].score > candidates[j].score
-	})
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
 
-	// Return top 5
 	result := make([]string, 0, 5)
-
-	for i := 0; i < len(candidates) && i < 5; i++ {
+	for i := 0; i < len(candidates) && len(result) < 5; i++ {
 		result = append(result, candidates[i].name)
 	}
 

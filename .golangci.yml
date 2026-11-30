@@ -73,9 +73,10 @@ linters:
       - std-error-handling
     rules:
       - linters:
+          - goconst
           - gocritic
           - gosec
-          - wsl
+          - wsl_v5
         path: _test\.go
     paths:
       - third_party$

@@ -6,10 +6,10 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/savid/iptv/internal/config"
 	"github.com/savid/iptv/internal/data"
-	"github.com/savid/iptv/internal/epg"
 	"github.com/savid/iptv/internal/hdhr"
 	"github.com/savid/iptv/internal/m3u"
 	"github.com/sirupsen/logrus"
@@ -194,18 +194,10 @@ func (r *Routes) handleM3U(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-func (r *Routes) handleEPG(w http.ResponseWriter, req *http.Request) {
-	epgData, _, ok := r.store.GetEPG()
+func (r *Routes) handleEPG(w http.ResponseWriter, _ *http.Request) {
+	xmlData, ok := r.store.GetEPGXML()
 	if !ok {
 		http.Error(w, "No EPG data available", http.StatusServiceUnavailable)
-
-		return
-	}
-
-	xmlData, err := epg.Marshal(epgData)
-	if err != nil {
-		r.log.WithError(err).Error("Failed to marshal EPG")
-		http.Error(w, "Failed to generate EPG", http.StatusInternalServerError)
 
 		return
 	}
@@ -226,7 +218,7 @@ func (r *Routes) handleHealth(w http.ResponseWriter, req *http.Request) {
 	}{
 		Status:   "ok",
 		HasData:  r.store.HasData(),
-		LastSync: r.store.LastSync().Format("2006-01-02T15:04:05Z"),
+		LastSync: lastSync(r.store.LastSync()),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -243,8 +235,17 @@ func (r *Routes) loggingMiddleware(next http.Handler) http.Handler {
 			"method": req.Method,
 			"path":   req.URL.Path,
 			"remote": req.RemoteAddr,
-		}).Info("HTTP request")
+		}).Debug("HTTP request")
 
 		next.ServeHTTP(w, req)
 	})
+}
+
+// lastSync renders the last refresh in UTC RFC 3339, or "" before the first.
+func lastSync(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+
+	return t.UTC().Format(time.RFC3339)
 }

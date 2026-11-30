@@ -343,3 +343,27 @@ func TestExtractAttribute(t *testing.T) {
 		})
 	}
 }
+
+func TestParseLenient_SkipsEntriesWithoutURL(t *testing.T) {
+	data := []byte(`#EXTM3U
+#EXTINF:-1 tvg-id="a" group-title="G",Channel A
+#EXTINF:-1 tvg-id="b" group-title="G",Channel B
+http://example.com/b
+#EXTVLCOPT:http-user-agent=Foo
+#EXTINF:-1 tvg-id="c" group-title="G",Channel C
+http://example.com/c
+#EXTINF:-1 tvg-id="d" group-title="G",Channel D
+`)
+
+	channels, skipped, err := ParseLenient(data)
+	require.NoError(t, err)
+	require.Equal(t, 2, skipped)
+	require.Len(t, channels, 2)
+	require.Equal(t, "Channel B", channels[0].Name)
+	require.Equal(t, "http://example.com/b", channels[0].URL)
+	require.Equal(t, "Channel C", channels[1].Name)
+
+	// The strict parser still rejects the same playlist.
+	_, err = Parse(data)
+	require.ErrorIs(t, err, ErrOrphanedChannel)
+}
