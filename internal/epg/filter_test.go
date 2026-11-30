@@ -352,159 +352,6 @@ func TestFilter_EmptyChannelNames(t *testing.T) {
 	require.Len(t, channelMap, 1)
 }
 
-func TestBuildChannelNameMap(t *testing.T) {
-	tests := []struct {
-		name     string
-		channels []m3u.Channel
-		expected map[string]bool
-	}{
-		{
-			name:     "empty channels",
-			channels: []m3u.Channel{},
-			expected: map[string]bool{},
-		},
-		{
-			name: "multiple channels",
-			channels: []m3u.Channel{
-				{Name: "ESPN"},
-				{Name: "HBO"},
-				{Name: "CNN"},
-			},
-			expected: map[string]bool{"ESPN": true, "HBO": true, "CNN": true},
-		},
-		{
-			name: "channels with empty names",
-			channels: []m3u.Channel{
-				{Name: "ESPN"},
-				{Name: ""},
-				{Name: "HBO"},
-			},
-			expected: map[string]bool{"ESPN": true, "HBO": true},
-		},
-		{
-			name: "duplicate channel names",
-			channels: []m3u.Channel{
-				{Name: "ESPN"},
-				{Name: "ESPN"},
-			},
-			expected: map[string]bool{"ESPN": true},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := buildChannelNameMap(tt.channels)
-			require.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-func TestBuildTVGIDMap(t *testing.T) {
-	tests := []struct {
-		name     string
-		channels []m3u.Channel
-		expected map[string]string
-	}{
-		{
-			name:     "empty channels",
-			channels: []m3u.Channel{},
-			expected: map[string]string{},
-		},
-		{
-			name: "channels with tvg-id",
-			channels: []m3u.Channel{
-				{Name: "ESPN", TVGID: "espn.us"},
-				{Name: "CNN", TVGID: "cnn.us"},
-			},
-			expected: map[string]string{"espn.us": "ESPN", "cnn.us": "CNN"},
-		},
-		{
-			name: "channels without tvg-id",
-			channels: []m3u.Channel{
-				{Name: "ESPN", TVGID: ""},
-				{Name: "CNN"},
-			},
-			expected: map[string]string{},
-		},
-		{
-			name: "mixed channels",
-			channels: []m3u.Channel{
-				{Name: "ESPN", TVGID: "espn.us"},
-				{Name: "HBO", TVGID: ""},
-				{Name: "CNN", TVGID: "cnn.us"},
-			},
-			expected: map[string]string{"espn.us": "ESPN", "cnn.us": "CNN"},
-		},
-		{
-			name: "channel with empty name ignored",
-			channels: []m3u.Channel{
-				{Name: "", TVGID: "orphan.id"},
-				{Name: "ESPN", TVGID: "espn.us"},
-			},
-			expected: map[string]string{"espn.us": "ESPN"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := buildTVGIDMap(tt.channels)
-			require.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-func TestMatchChannelsByTVGID(t *testing.T) {
-	log := newTestLogger()
-
-	m3uChannels := []m3u.Channel{
-		{Name: "US: ESPN", TVGID: "espn.us"},
-		{Name: "US: CNN", TVGID: "cnn.us"},
-		{Name: "Local News", TVGID: ""}, // No tvg-id, will match by name
-	}
-
-	epgChannels := []Channel{
-		{ID: "espn.us", DisplayName: "ESPN"},
-		{ID: "cnn.us", DisplayName: "CNN"},
-		{ID: "local.news", DisplayName: "Local News"},
-	}
-
-	channelNameMap := buildChannelNameMap(m3uChannels)
-	tvgIDMap := buildTVGIDMap(m3uChannels)
-	normalizedNameMap := buildNormalizedNameMap(m3uChannels)
-
-	matched, idMap := matchChannels(log, epgChannels, channelNameMap, tvgIDMap, normalizedNameMap)
-
-	require.Len(t, matched, 3)
-	// Matched by tvg-id
-	require.Equal(t, "US: ESPN", idMap["espn.us"])
-	require.Equal(t, "US: CNN", idMap["cnn.us"])
-	// Matched by display name
-	require.Equal(t, "Local News", idMap["local.news"])
-}
-
-func TestMatchChannelsTVGIDPriority(t *testing.T) {
-	log := newTestLogger()
-
-	// M3U channel has tvg-id that matches EPG, but different display name
-	m3uChannels := []m3u.Channel{
-		{Name: "US: ESPN HD", TVGID: "espn.us"},
-	}
-
-	epgChannels := []Channel{
-		{ID: "espn.us", DisplayName: "ESPN"}, // Different display name
-	}
-
-	channelNameMap := buildChannelNameMap(m3uChannels)
-	tvgIDMap := buildTVGIDMap(m3uChannels)
-	normalizedNameMap := buildNormalizedNameMap(m3uChannels)
-
-	matched, idMap := matchChannels(log, epgChannels, channelNameMap, tvgIDMap, normalizedNameMap)
-
-	require.Len(t, matched, 1)
-	// Should match by tvg-id, returning M3U channel name
-	require.Equal(t, "US: ESPN HD", idMap["espn.us"])
-}
-
 func TestGenerateChannelID(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -530,30 +377,6 @@ func TestGenerateChannelID(t *testing.T) {
 	id2 := generateChannelID("HBO")
 
 	require.NotEqual(t, id1, id2)
-}
-
-func TestIsNumericSuffix(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected bool
-	}{
-		{"1", true},
-		{"2", true},
-		{"123", true},
-		{"0", true},
-		{"", false},
-		{"a", false},
-		{"1a", false},
-		{"a1", false},
-		{"-1", true}, // strconv.Atoi parses negative numbers
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result := isNumericSuffix(tt.input)
-			require.Equal(t, tt.expected, result)
-		})
-	}
 }
 
 func TestFilter_CategoryPopulation(t *testing.T) {
@@ -582,7 +405,7 @@ func TestFilter_CategoryPopulation(t *testing.T) {
 	categoryMap := make(map[string]string)
 
 	for _, prog := range filtered.Programs {
-		categoryMap[prog.Title] = prog.Category
+		categoryMap[prog.Title] = firstCategory(prog)
 	}
 
 	require.Equal(t, "US Sports", categoryMap["SportsCenter"])
@@ -609,7 +432,7 @@ func TestFilter_CategoryPopulationForFakeChannels(t *testing.T) {
 	categoryMap := make(map[string]string)
 
 	for _, prog := range filtered.Programs {
-		categoryMap[prog.Title] = prog.Category
+		categoryMap[prog.Title] = firstCategory(prog)
 	}
 
 	require.Equal(t, "Sports", categoryMap["New Sports Channel"])
@@ -634,7 +457,7 @@ func TestFilter_CategoryPopulationForFakeProgrammes(t *testing.T) {
 
 	require.Len(t, filtered.Programs, 1)
 	require.Equal(t, "ESPN", filtered.Programs[0].Title)
-	require.Equal(t, "US Sports", filtered.Programs[0].Category)
+	require.Equal(t, []string{"US Sports"}, filtered.Programs[0].Categories)
 }
 
 func TestBuildCategoryMap(t *testing.T) {
@@ -743,109 +566,10 @@ func TestNormalizeChannelName(t *testing.T) {
 	}
 }
 
-func TestBuildNormalizedNameMap(t *testing.T) {
-	tests := []struct {
-		name     string
-		channels []m3u.Channel
-		expected map[string]m3uNormalizedInfo
-	}{
-		{
-			name:     "empty channels",
-			channels: []m3u.Channel{},
-			expected: map[string]m3uNormalizedInfo{},
-		},
-		{
-			name: "channels without tvg-id",
-			channels: []m3u.Channel{
-				{Name: "USA  ESPN", TVGID: ""},
-				{Name: "USA  CNN", TVGID: ""},
-			},
-			expected: map[string]m3uNormalizedInfo{
-				"espn": {originalName: "USA  ESPN", normalizedName: "espn", region: "us"},
-				"cnn":  {originalName: "USA  CNN", normalizedName: "cnn", region: "us"},
-			},
-		},
-		{
-			name: "skip channels with tvg-id",
-			channels: []m3u.Channel{
-				{Name: "US: ESPN", TVGID: "espn.us"},
-				{Name: "USA  ESPN", TVGID: ""},
-			},
-			expected: map[string]m3uNormalizedInfo{
-				"espn": {originalName: "USA  ESPN", normalizedName: "espn", region: "us"},
-			},
-		},
-		{
-			name: "skip duplicate names that have tvg-id variant",
-			channels: []m3u.Channel{
-				{Name: "US: ESPN", TVGID: "espn.us"},
-				{Name: "US: ESPN", TVGID: ""},
-				{Name: "USA  ESPN", TVGID: ""},
-			},
-			expected: map[string]m3uNormalizedInfo{
-				"espn": {originalName: "USA  ESPN", normalizedName: "espn", region: "us"},
-			},
-		},
-		{
-			name: "first occurrence wins for same normalized name",
-			channels: []m3u.Channel{
-				{Name: "USA  ESPN", TVGID: ""},
-				{Name: "US: ESPN (HD)", TVGID: ""},
-			},
-			expected: map[string]m3uNormalizedInfo{
-				"espn": {originalName: "USA  ESPN", normalizedName: "espn", region: "us"},
-			},
-		},
+func firstCategory(prog Programme) string {
+	if len(prog.Categories) == 0 {
+		return ""
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := buildNormalizedNameMap(tt.channels)
-			require.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-func TestMatchChannelsByNormalizedName(t *testing.T) {
-	log := newTestLogger()
-
-	m3uChannels := []m3u.Channel{
-		{Name: "US: ESPN", TVGID: "espn.us"},
-		{Name: "USA  CNN", TVGID: ""},  // No tvg-id, should match via normalized
-		{Name: "Carib FOX", TVGID: ""}, // No tvg-id, should match via normalized
-	}
-
-	epgChannels := []Channel{
-		{ID: "espn.us", DisplayName: "ESPN"},
-		{ID: "", DisplayName: "ID CNN (D)"}, // Normalizes to "cnn"
-		{ID: "", DisplayName: "UK: FOX"},    // Normalizes to "fox"
-	}
-
-	channelNameMap := buildChannelNameMap(m3uChannels)
-	tvgIDMap := buildTVGIDMap(m3uChannels)
-	normalizedNameMap := buildNormalizedNameMap(m3uChannels)
-
-	matched, idMap := matchChannels(log, epgChannels, channelNameMap, tvgIDMap, normalizedNameMap)
-
-	require.Len(t, matched, 3)
-	// Matched by tvg-id
-	require.Equal(t, "US: ESPN", idMap["espn.us"])
-	// Matched by normalized name
-	foundCNN := false
-	foundFOX := false
-
-	for id, name := range idMap {
-		if name == "USA  CNN" {
-			foundCNN = true
-
-			require.NotEqual(t, "espn.us", id)
-		}
-
-		if name == "Carib FOX" {
-			foundFOX = true
-		}
-	}
-
-	require.True(t, foundCNN, "USA  CNN should be matched via normalized name")
-	require.True(t, foundFOX, "Carib FOX should be matched via normalized name")
+	return prog.Categories[0]
 }

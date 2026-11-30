@@ -16,6 +16,7 @@ type Store struct {
 
 	m3uChannels []m3u.Channel
 	epgData     *epg.TV
+	epgXML      []byte // epgData marshalled once per refresh
 	channelMap  map[string]string
 	lastSync    time.Time
 }
@@ -25,6 +26,39 @@ func NewStore() *Store {
 	return &Store{
 		channelMap: make(map[string]string),
 	}
+}
+
+// Update replaces playlist and guide together, so readers never see a new
+// playlist paired with a guide built for the old one. The guide is marshalled
+// here, once per refresh, instead of on every /epg.xml request.
+func (s *Store) Update(channels []m3u.Channel, epgData *epg.TV, channelMap map[string]string) error {
+	xmlData, err := epg.Marshal(epgData)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.m3uChannels = channels
+	s.epgData = epgData
+	s.epgXML = xmlData
+	s.channelMap = channelMap
+	s.lastSync = time.Now()
+
+	return nil
+}
+
+// GetEPGXML returns the marshalled guide from the last Update.
+func (s *Store) GetEPGXML() ([]byte, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.epgXML == nil {
+		return nil, false
+	}
+
+	return s.epgXML, true
 }
 
 // SetM3U updates the M3U channels.
@@ -54,6 +88,7 @@ func (s *Store) SetEPG(data *epg.TV, channelMap map[string]string) {
 	defer s.mu.Unlock()
 
 	s.epgData = data
+	s.epgXML = nil
 	s.channelMap = channelMap
 	s.lastSync = time.Now()
 }

@@ -110,3 +110,14 @@ func (c *Config) EPGURLs() []string {
 
 	return result
 }
+
+// RedactURL keeps only scheme and host, for logging. Provider playlist and
+// guide URLs usually carry account credentials in the path or query string.
+func RedactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "<redacted>"
+	}
+
+	return u.Scheme + "://" + u.Host + "/…"
+}

@@ -240,3 +240,9 @@ func TestListenAddr(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactURL(t *testing.T) {
+	require.Equal(t, "https://provider.example/…", RedactURL("https://provider.example/get.php?username=me&password=secret&type=m3u"))
+	require.Equal(t, "http://epg.example:8080/…", RedactURL("http://user:pass@epg.example:8080/xmltv/me/secret.xml"))
+	require.Equal(t, "<redacted>", RedactURL("not a url"))
+}

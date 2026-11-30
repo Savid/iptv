@@ -30,7 +30,7 @@ internal/
 ├── data/             # Thread-safe store, fetcher, refresher
 ├── hdhr/             # HDHomeRun protocol emulation
 ├── m3u/              # M3U playlist parser
-└── epg/              # XMLTV parser and filter
+└── epg/              # XMLTV parser, channel matching (match.go), filter and merge
 ```
 
 ## Testing M3U → EPG Matching
@@ -38,7 +38,7 @@ internal/
 Use the matcher tool to debug channel matching between M3U playlists and EPG data:
 
 ```bash
-go run cmd/matcher/main.go --m3u <M3U_URL> --epg <EPG_URL>
+go run ./cmd/matcher --m3u <M3U_URL_OR_PATH> --epg <EPG_URL_OR_PATH> [--unmatched]
 ```
 
 This outputs matching statistics and identifies unmatched channels to help debug why certain channels don't link to EPG data.
